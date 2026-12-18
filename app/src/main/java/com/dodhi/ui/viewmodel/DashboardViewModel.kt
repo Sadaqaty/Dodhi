@@ -32,8 +32,15 @@ import com.dodhi.data.model.Payment
 import com.dodhi.data.model.MilkSource
 import com.dodhi.util.PdfManager
 import androidx.core.content.FileProvider
+import androidx.room.withTransaction
 import android.content.Intent
 import android.net.Uri
+
+/** Upper bound for a backup file (bytes) — also used as the read cap while streaming. */
+private const val MAX_BACKUP_BYTES = 10 * 1024 * 1024
+
+/** How many exported backup copies are kept on disk. */
+private const val KEEP_BACKUP_COPIES = 5
 
 class DashboardViewModel(application: Application) : AndroidViewModel(application) {
     private val db = DodhiDatabase.getDatabase(application)
@@ -188,6 +195,14 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             return if (year != other.year) year.compareTo(other.year)
             else month.compareTo(other.month)
         }
+        /**
+         * Half-open range for a month: `[1st 00:00:00.000, 1st of next month 00:00:00.000)`.
+         *
+         * The end must be exclusive because the DAO queries use `date < :end` (records) and
+         * `date >= :start AND date < :end` (payments). The previous implementation stopped at
+         * 23:59:00.000, which silently dropped every record/payment made in the last minute
+         * of the month — and dropped it from *both* months.
+         */
         fun toCalendarRange(): Pair<Long, Long> {
             val cal = Calendar.getInstance().apply {
                 set(Calendar.YEAR, year)
@@ -199,21 +214,26 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 set(Calendar.MILLISECOND, 0)
             }
             val start = cal.timeInMillis
-            cal.set(Calendar.DAY_OF_MONTH, cal.getActualMaximum(Calendar.DAY_OF_MONTH))
-            cal.set(Calendar.HOUR_OF_DAY, 23)
-            cal.set(Calendar.MINUTE, 59)
-            val end = cal.timeInMillis
-            return Pair(start, end)
+            cal.add(Calendar.MONTH, 1)
+            return Pair(start, cal.timeInMillis)
         }
     }
 
-    /** Returns a sorted (newest first) list of all months that have delivery records. */
+    /**
+     * Returns a sorted (newest first) list of all months that have delivery records **or**
+     * payments. Deriving it from deliveries alone hid months in which the Dodhi received
+     * money but delivered nothing (holiday / off month), making those payments unreviewable.
+     */
     fun getAvailableMonths(): Flow<List<MonthYear>> {
-        return dao.getAllRecords().map { records ->
-            records.map { record ->
-                val cal = Calendar.getInstance().apply { timeInMillis = record.date }
-                MonthYear(cal.get(Calendar.YEAR), cal.get(Calendar.MONTH))
-            }.distinct().sortedDescending()
+        return combine(dao.getAllRecords(), dao.getAllPayments()) { records, payments ->
+            (records.asSequence().map { it.date } + payments.asSequence().map { it.date })
+                .map { date ->
+                    val cal = Calendar.getInstance().apply { timeInMillis = date }
+                    MonthYear(cal.get(Calendar.YEAR), cal.get(Calendar.MONTH))
+                }
+                .distinct()
+                .sortedDescending()
+                .toList()
         }
     }
 
@@ -278,9 +298,9 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             *گاہک:* ${customer.name}
             *مہینہ:* $month
             
-            *اس مہینے کا بل:* ${totalMonthVal.toInt()} روپے
-            *پچھلا بقایا:* ${(balanceVal - totalMonthVal).toInt()} روپے
-            *کل واجب الادا:* ${balanceVal.toInt()} روپے
+            *اس مہینے کا بل:* ${money(totalMonthVal)} روپے
+            *پچھلا بقایا:* ${money(balanceVal - totalMonthVal)} روپے
+            *کل واجب الادا:* ${money(balanceVal)} روپے
             --------------------------
             *دودهی ایپ (Dodhi App)*
             """.trimIndent()
@@ -362,12 +382,27 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         val nagaCount: Int
     )
 
+    /**
+     * Start of the current month, at exactly 00:00:00.000.
+     *
+     * MILLISECOND has to be zeroed explicitly: `Calendar.getInstance()` carries the current
+     * millisecond component, and since delivery records are stamped at exactly `…000 ms`,
+     * leaving it set excluded **every record on the 1st of the month** from the dashboard
+     * sales/collection totals and from the volume chart.
+     */
+    /**
+     * Money amount for text reports: rounded to the nearest rupee so a bill of
+     * 1000.99 Rs. is not printed as 1000 (never truncated with `toInt()`).
+     */
+    private fun money(value: Double): String = kotlin.math.round(value).toLong().toString()
+
     private fun getStartOfCurrentMonth(): Long {
         return Calendar.getInstance().apply {
             set(Calendar.DAY_OF_MONTH, 1)
             set(Calendar.HOUR_OF_DAY, 0)
             set(Calendar.MINUTE, 0)
             set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
         }.timeInMillis
     }
 
@@ -410,7 +445,9 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun deleteCustomer(customer: Customer) {
         viewModelScope.launch {
-            dao.deleteCustomer(customer)
+            // Also removes the customer's delivery records and payments so they can't be
+            // counted as orphans in the global/monthly report totals.
+            dao.deleteCustomerWithHistory(customer)
         }
     }
 
@@ -427,43 +464,49 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 set(Calendar.MILLISECOND, 0)
             }
             val date = dateCal.timeInMillis
-            
-            // USE PRECISE SINGLE-RECORD QUERY
-            val existing = dao.getRecordForCustomerOnDate(customer.id, date)
-            
-            var targetQuantity = quantity
-            var targetType = type
-            var isExtra = false
-            
-            if (type == "Extra" && existing != null && existing.type != "Naga") {
-                targetQuantity = existing.quantity + quantity
-                targetType = "Delivered"
-                isExtra = true
-            } else if (type == "Naga") {
-                targetQuantity = 0.0
-            }
 
-            // RATE HANDLING:
-            // We capture the rate AT THE TIME of the record.
-            // If the Dodhi changes his global rate tomorrow, old records remain unaffected
-            // because their amount is already pre-calculated and stored.
-            val targetRate = if (type == "Extra" && existing != null) {
-                if (existing.rate > 0) existing.rate else (customer.customRate ?: customer.rate)
-            } else {
-                customer.customRate ?: customer.rate
-            }
+            // The read-modify-write below must be atomic: two rapid taps both observed
+            // `existing == null` and inserted two rows for the same customer/day, producing a
+            // permanent duplicate line item on the customer's ledger. Room serialises
+            // transactions on a single thread, so this makes the check-and-insert one unit.
+            db.withTransaction {
+                // USE PRECISE SINGLE-RECORD QUERY
+                val existing = dao.getRecordForCustomerOnDate(customer.id, date)
 
-            val record = DeliveryRecord(
-                id = existing?.id ?: 0,
-                customerId = customer.id,
-                date = date,
-                quantity = targetQuantity,
-                type = targetType,
-                isExtra = isExtra,
-                amount = targetQuantity * targetRate,
-                rate = targetRate
-            )
-            dao.insertRecord(record)
+                var targetQuantity = quantity
+                var targetType = type
+                var isExtra = false
+
+                if (type == "Extra" && existing != null && existing.type != "Naga") {
+                    targetQuantity = existing.quantity + quantity
+                    targetType = "Delivered"
+                    isExtra = true
+                } else if (type == "Naga") {
+                    targetQuantity = 0.0
+                }
+
+                // RATE HANDLING:
+                // We capture the rate AT THE TIME of the record.
+                // If the Dodhi changes his global rate tomorrow, old records remain unaffected
+                // because their amount is already pre-calculated and stored.
+                val targetRate = if (existing != null && existing.rate > 0) {
+                    existing.rate
+                } else {
+                    customer.customRate ?: customer.rate
+                }
+
+                val record = DeliveryRecord(
+                    id = existing?.id ?: 0,
+                    customerId = customer.id,
+                    date = date,
+                    quantity = targetQuantity,
+                    type = targetType,
+                    isExtra = isExtra,
+                    amount = targetQuantity * targetRate,
+                    rate = targetRate
+                )
+                dao.insertRecord(record)
+            }
         }
     }
 
@@ -475,37 +518,40 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 db.forceCheckpoint()
-                val customersList = dao.getAllCustomersSync()
-                val recordsList = dao.getAllRecordsSync()
-                val paymentsList = dao.getAllPaymentsSync()
-                val milkSourcesList = dao.getAllMilkSourcesSync()
 
-                if (customersList.isEmpty()) {
+                // Read all four tables inside one transaction: a record written between two
+                // independent reads would be exported without its customer, and the resulting
+                // file would be rejected by validate() the next time it is restored.
+                val backupData = db.withTransaction {
+                    BackupData(
+                        customers = dao.getAllCustomersSync(),
+                        transactions = dao.getAllRecordsSync(),
+                        payments = dao.getAllPaymentsSync(),
+                        milkSources = dao.getAllMilkSourcesSync(),
+                        timestamp = System.currentTimeMillis(),
+                        version = BackupData.CURRENT_VERSION
+                    )
+                }
+
+                if (backupData.customers.isNullOrEmpty()) {
                     withContext(Dispatchers.Main) {
                         android.widget.Toast.makeText(context, "No data to export", android.widget.Toast.LENGTH_SHORT).show()
                     }
                     return@launch
                 }
 
-                val backupData = BackupData(
-                    customers = customersList,
-                    transactions = recordsList,
-                    payments = paymentsList,
-                    milkSources = milkSourcesList,
-                    timestamp = System.currentTimeMillis(),
-                    version = 1
-                )
-                val gson = GsonBuilder().setPrettyPrinting().create()
-                val jsonString = gson.toJson(backupData)
-
-                val backupDir = File(context.cacheDir, "backups")
+                // A backup must survive cache clean-up, so it lives in filesDir (not cacheDir).
+                val backupDir = File(context.filesDir, "backups")
                 if (!backupDir.exists()) backupDir.mkdirs()
 
-                // Clean up old backup files (keep last 3)
+                // Keep the most recent backups only
                 backupDir.listFiles()?.filter { it.name.startsWith("dodhi_backup_") && it.name.endsWith(".json") }
                     ?.sortedByDescending { it.lastModified() }
-                    ?.drop(3)
+                    ?.drop(KEEP_BACKUP_COPIES)
                     ?.forEach { it.delete() }
+
+                val gson = GsonBuilder().setPrettyPrinting().create()
+                val jsonString = gson.toJson(backupData)
 
                 val backupFile = File(backupDir, "dodhi_backup_${System.currentTimeMillis()}.json")
                 backupFile.writeText(jsonString)
@@ -536,29 +582,51 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun previewImportBackup(context: Context, uri: Uri, onResult: (BackupData?, String?) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                // Check the size BEFORE reading the file into memory: `readText()` on an
+                // arbitrary user-picked file could otherwise OOM (and OutOfMemoryError is an
+                // Error, not an Exception, so it escaped the catch block below).
+                val declaredSize = context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+                if (declaredSize > MAX_BACKUP_BYTES) {
+                    withContext(Dispatchers.Main) { onResult(null, "Backup file too large") }
+                    return@launch
+                }
+
                 val inputStream = context.contentResolver.openInputStream(uri)
                 if (inputStream == null) {
                     withContext(Dispatchers.Main) { onResult(null, "Unable to open backup file") }
                     return@launch
                 }
 
-                val jsonString = inputStream.bufferedReader().use { it.readText() }
-
-                // Size guard: reject files over 10MB
-                if (jsonString.length > 10 * 1024 * 1024) {
-                    withContext(Dispatchers.Main) { onResult(null, "Backup file too large") }
-                    return@launch
+                val jsonString = inputStream.bufferedReader().use { reader ->
+                    val sb = StringBuilder()
+                    val buf = CharArray(8 * 1024)
+                    var read: Int
+                    while (reader.read(buf).also { read = it } != -1) {
+                        sb.append(buf, 0, read)
+                        if (sb.length > MAX_BACKUP_BYTES) {
+                            withContext(Dispatchers.Main) { onResult(null, "Backup file too large") }
+                            return@launch
+                        }
+                    }
+                    sb.toString()
                 }
 
                 val gson = GsonBuilder().create()
                 val backupData = try {
                     gson.fromJson(jsonString, BackupData::class.java)
-                } catch (e: Exception) {
+                } catch (e: Throwable) {
                     null
                 }
 
                 if (backupData == null) {
                     withContext(Dispatchers.Main) { onResult(null, "Unable to read backup file — it may be corrupted") }
+                    return@launch
+                }
+
+                if (backupData.isFromNewerAppVersion()) {
+                    withContext(Dispatchers.Main) {
+                        onResult(null, "This backup was made by a newer version of the app. Please update first.")
+                    }
                     return@launch
                 }
 
@@ -569,9 +637,9 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 }
 
                 withContext(Dispatchers.Main) { onResult(backupData, null) }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 e.printStackTrace()
-                withContext(Dispatchers.Main) { onResult(null, "Error reading backup: ${e.localizedMessage}") }
+                withContext(Dispatchers.Main) { onResult(null, "Error reading backup: ${e.localizedMessage ?: "unknown error"}") }
             }
         }
     }
@@ -579,15 +647,44 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun executeImportBackup(context: Context, backupData: BackupData, onSuccess: () -> Unit, onError: (String) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                // Reset all IDs to 0 so Room auto-generates new ones — avoids ID collisions
-                val cleanData = backupData.withResetIds()
+                // Defensive: this is the only function that can wipe the database, so it must
+                // not trust a caller that skipped the preview step.
+                val validationError = backupData.validate()
+                if (validationError != null) {
+                    withContext(Dispatchers.Main) { onError(validationError) }
+                    return@launch
+                }
+
+                // NOTE: ids are intentionally **not** reset here. `importBackup()` clears all
+                // four tables first (same transaction), so the original primary keys can be
+                // reused as-is and every record keeps pointing at its real customer.
+                // Resetting ids previously orphaned all records (customerId = 0), which made
+                // every restored customer show a zero balance with no history.
+                val customersList = backupData.customers ?: emptyList()
+                val recordsList = backupData.transactions ?: emptyList()
+                val paymentsList = backupData.payments ?: emptyList()
+                val milkSourcesList = backupData.milkSources ?: emptyList()
+
+                if (customersList.isEmpty()) {
+                    withContext(Dispatchers.Main) { onError("No customers found in backup") }
+                    return@launch
+                }
 
                 dao.importBackup(
-                    customersList = cleanData.customers ?: emptyList(),
-                    recordsList = cleanData.transactions ?: emptyList(),
-                    paymentsList = cleanData.payments ?: emptyList(),
-                    milkSourcesList = cleanData.milkSources ?: emptyList()
+                    customersList = customersList,
+                    recordsList = recordsList,
+                    paymentsList = paymentsList,
+                    milkSourcesList = milkSourcesList
                 )
+
+                // Integrity check: never report success while records point at a customer
+                // that does not exist (this is exactly what the old id-resetting code did).
+                val importedCustomerIds = customersList.map { it.id }.toSet()
+                val orphaned = recordsList.count { it.customerId !in importedCustomerIds } +
+                    paymentsList.count { it.customerId !in importedCustomerIds }
+                if (orphaned > 0) {
+                    throw IllegalStateException("$orphaned records could not be linked to a customer")
+                }
 
                 db.forceCheckpoint()
 
@@ -603,47 +700,73 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun sharePdfReport(context: Context, customer: Customer, isUrdu: Boolean) {
         viewModelScope.launch {
-            val records = dao.getRecordsForCustomerSync(customer.id)
-            val payments = dao.getPaymentsForCustomerSync(customer.id)
-            val month = Calendar.getInstance()
-            val recordsInMonth = records.filter { isSameMonth(it.date, month) }
-            val paymentsInMonth = payments.filter { isSameMonth(it.date, month) }
-            val currentNet = recordsInMonth.sumOf { it.amount } - paymentsInMonth.sumOf { it.amount }
-            val totalBalance = records.sumOf { it.amount } - payments.sumOf { it.amount }
-            val previousBalance = totalBalance - currentNet
+            try {
+                // Rendering + writing the PDF is disk-bound; do it off the main thread so it
+                // can't jank the UI or trigger an ANR on a long statement.
+                val file = withContext(Dispatchers.IO) {
+                    val allRecords = dao.getRecordsForCustomerSync(customer.id)
+                    val allPayments = dao.getPaymentsForCustomerSync(customer.id)
+                    val month = Calendar.getInstance()
+                    val monthStart = getStartOfCurrentMonth()
 
-            val pdfManager = PdfManager(context)
-            val file = pdfManager.generateCustomerReport(
-                milkmanName = milkmanName.value,
-                customer = customer,
-                records = records,
-                payments = payments,
-                month = month,
-                isUrdu = isUrdu,
-                previousBalance = previousBalance
-            )
-            
-            if (file != null) {
-                try {
-                    val uri: Uri = FileProvider.getUriForFile(
-                        context.applicationContext,
-                        "${context.packageName}.fileprovider",
-                        file
+                    // Balance carried forward: everything settled BEFORE this month.
+                    val previousBalance =
+                        allRecords.filter { it.date < monthStart }.sumOf { it.amount } -
+                            allPayments.filter { it.date < monthStart }.sumOf { it.amount }
+
+                    PdfManager(context).generateCustomerReport(
+                        milkmanName = milkmanName.value,
+                        customer = customer,
+                        records = allRecords,
+                        payments = allPayments,
+                        month = month,
+                        isUrdu = isUrdu,
+                        previousBalance = previousBalance
                     )
-                    
-                    val intent = Intent(Intent.ACTION_SEND).apply {
-                        type = "application/pdf"
-                        putExtra(Intent.EXTRA_STREAM, uri)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    val chooser = Intent.createChooser(intent, if (isUrdu) "رپورٹ شیئر کریں" else "Share Report")
-                    chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(chooser)
-                } catch (e: Exception) {
-                    e.printStackTrace()
+                }
+
+                shareGeneratedPdf(context, file, isUrdu)
+            } catch (e: Exception) {
+                e.printStackTrace()
+                withContext(Dispatchers.Main) {
+                    toast(context, if (isUrdu) "رپورٹ بنانے میں مسئلہ ہوگیا" else "Couldn't generate report")
                 }
             }
         }
+    }
+
+    /** Shares a generated PDF, or tells the user why it could not be shared. */
+    private suspend fun shareGeneratedPdf(context: Context, file: File?, isUrdu: Boolean) {
+        if (file == null) {
+            withContext(Dispatchers.Main) {
+                toast(context, if (isUrdu) "رپورٹ بنانے میں مسئلہ ہوگیا" else "Couldn't generate report")
+            }
+            return
+        }
+        try {
+            val uri: Uri = FileProvider.getUriForFile(
+                context.applicationContext,
+                "${context.packageName}.fileprovider",
+                file
+            )
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/pdf"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(intent, if (isUrdu) "رپورٹ شیئر کریں" else "Share Report")
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(chooser)
+        } catch (e: Exception) {
+            e.printStackTrace()
+            withContext(Dispatchers.Main) {
+                toast(context, if (isUrdu) "شیئر نہیں ہو سکا" else "Couldn't share the report")
+            }
+        }
+    }
+
+    private fun toast(context: Context, message: String) {
+        android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
     }
 
     fun shareTextReport(context: Context, customer: Customer, isUrdu: Boolean) {
@@ -681,17 +804,21 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             
             sb.append("\n------------------\n")
             if (previousBalance != 0.0) {
-                sb.append(if (isUrdu) "*پچھلا بقایا:* ${previousBalance.toInt()} Rs.\n" else "*Prev. Balance:* ${previousBalance.toInt()} Rs.\n")
+                sb.append(if (isUrdu) "*پچھلا بقایا:* ${money(previousBalance)} Rs.\n" else "*Prev. Balance:* ${money(previousBalance)} Rs.\n")
             }
-            sb.append(if (isUrdu) "*اس مہینے کا بل:* ${totalBill.toInt()} Rs.\n" else "*Monthly Bill:* ${totalBill.toInt()} Rs.\n")
-            sb.append(if (isUrdu) "*ادائیگی:* ${totalPaid.toInt()} Rs.\n" else "*Monthly Paid:* ${totalPaid.toInt()} Rs.\n")
-            sb.append(if (isUrdu) "*کل واجب الادا:* ${totalBalance.toInt()} Rs.\n" else "*Total Payable:* ${totalBalance.toInt()} Rs.\n")
+            sb.append(if (isUrdu) "*اس مہینے کا بل:* ${money(totalBill)} Rs.\n" else "*Monthly Bill:* ${money(totalBill)} Rs.\n")
+            sb.append(if (isUrdu) "*ادائیگی:* ${money(totalPaid)} Rs.\n" else "*Monthly Paid:* ${money(totalPaid)} Rs.\n")
+            sb.append(if (isUrdu) "*کل واجب الادا:* ${money(totalBalance)} Rs.\n" else "*Total Payable:* ${money(totalBalance)} Rs.\n")
 
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
                 putExtra(Intent.EXTRA_TEXT, sb.toString())
             }
-            context.startActivity(Intent.createChooser(intent, if (isUrdu) "ہساب شیئر کریں" else "Share Ledger"))
+            val chooser = Intent.createChooser(intent, if (isUrdu) "ہساب شیئر کریں" else "Share Ledger")
+            // Every other share path in this class sets this flag; without it a share from a
+            // non-Activity context throws AndroidRuntimeException.
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(chooser)
         }
     }
 
@@ -730,11 +857,11 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             
             sb.append("\n------------------\n")
             if (previousBalance != 0.0) {
-                sb.append(if (isUrdu) "*پچھلا بقایا:* ${previousBalance.toInt()} Rs.\n" else "*Prev. Balance:* ${previousBalance.toInt()} Rs.\n")
+                sb.append(if (isUrdu) "*پچھلا بقایا:* ${money(previousBalance)} Rs.\n" else "*Prev. Balance:* ${money(previousBalance)} Rs.\n")
             }
-            sb.append(if (isUrdu) "*اس مہینے کا بل:* ${totalBill.toInt()} Rs.\n" else "*Monthly Bill:* ${totalBill.toInt()} Rs.\n")
-            sb.append(if (isUrdu) "*ادائیگی:* ${totalPaid.toInt()} Rs.\n" else "*Monthly Paid:* ${totalPaid.toInt()} Rs.\n")
-            sb.append(if (isUrdu) "*کل واجب الادا:* ${totalBalance.toInt()} Rs.\n" else "*Total Payable:* ${totalBalance.toInt()} Rs.\n")
+            sb.append(if (isUrdu) "*اس مہینے کا بل:* ${money(totalBill)} Rs.\n" else "*Monthly Bill:* ${money(totalBill)} Rs.\n")
+            sb.append(if (isUrdu) "*ادائیگی:* ${money(totalPaid)} Rs.\n" else "*Monthly Paid:* ${money(totalPaid)} Rs.\n")
+            sb.append(if (isUrdu) "*کل واجب الادا:* ${money(totalBalance)} Rs.\n" else "*Total Payable:* ${money(totalBalance)} Rs.\n")
 
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
@@ -748,7 +875,9 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     type = "text/plain"
                     putExtra(Intent.EXTRA_TEXT, sb.toString())
                 }
-                context.startActivity(Intent.createChooser(generalIntent, if (isUrdu) "ہساب شیئر کریں" else "Share Ledger"))
+                val chooser = Intent.createChooser(generalIntent, if (isUrdu) "ہساب شیئر کریں" else "Share Ledger")
+                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(chooser)
             }
         }
     }
@@ -762,56 +891,46 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     /** Generate and share a PDF report for a single customer for a specific month */
     fun sharePdfForMonth(context: Context, customer: Customer, monthYear: MonthYear, isUrdu: Boolean) {
         viewModelScope.launch {
-            val (start, end) = monthYear.toCalendarRange()
-            val records = dao.getRecordsInPeriod(start, end).first()
-                .filter { it.customerId == customer.id }
-            val payments = dao.getPaymentsForCustomerSync(customer.id)
-                .filter { p -> val c = Calendar.getInstance().apply { timeInMillis = p.date }
-                    c.get(Calendar.YEAR) == monthYear.year && c.get(Calendar.MONTH) == monthYear.month }
-            val cal = Calendar.getInstance().apply {
-                set(Calendar.YEAR, monthYear.year)
-                set(Calendar.MONTH, monthYear.month)
-                set(Calendar.DAY_OF_MONTH, 1)
-            }
-            val currentNet = records.sumOf { it.amount } - payments.filter { p -> 
-                val c = Calendar.getInstance().apply { timeInMillis = p.date }
-                c.get(Calendar.YEAR) == monthYear.year && c.get(Calendar.MONTH) == monthYear.month 
-            }.sumOf { it.amount }
-            
-            // For sharePdfForMonth, we need the total balance up to that month...
-            // Actually, usually users want the "Grand Total to Date".
-            // Let's stick to the user's request: "include previously remaining money".
-            val grandRecords = dao.getRecordsForCustomerSync(customer.id)
-            val grandPayments = dao.getPaymentsForCustomerSync(customer.id)
-            val grandTotalBalance = grandRecords.sumOf { it.amount } - grandPayments.sumOf { it.amount }
-            val previousBalance = grandTotalBalance - currentNet
+            try {
+                val (start, end) = monthYear.toCalendarRange()
+                val file = withContext(Dispatchers.IO) {
+                    val allRecords = dao.getRecordsForCustomerSync(customer.id)
+                    val allPayments = dao.getPaymentsForCustomerSync(customer.id)
 
-            val pdfManager = PdfManager(context)
-            val file = pdfManager.generateCustomerReport(
-                milkmanName = milkmanName.value,
-                customer = customer,
-                records = records,
-                payments = payments,
-                month = cal,
-                isUrdu = isUrdu,
-                previousBalance = previousBalance
-            )
-            if (file != null) {
-                try {
-                    val uri: Uri = FileProvider.getUriForFile(
-                        context.applicationContext,
-                        "${context.packageName}.fileprovider",
-                        file
-                    )
-                    val intent = Intent(Intent.ACTION_SEND).apply {
-                        type = "application/pdf"
-                        putExtra(Intent.EXTRA_STREAM, uri)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    val records = allRecords.filter { it.date >= start && it.date < end }
+                    val payments = allPayments.filter { it.date >= start && it.date < end }
+
+                    // The carried-forward balance must only include the months BEFORE this one.
+                    // Using the all-time balance made historical statements show "Prev. Balance"
+                    // as the customer's *current* balance and "Total Payable" as the all-time
+                    // balance — a wrong financial document.
+                    val previousBalance =
+                        allRecords.filter { it.date < start }.sumOf { it.amount } -
+                            allPayments.filter { it.date < start }.sumOf { it.amount }
+
+                    val cal = Calendar.getInstance().apply {
+                        set(Calendar.YEAR, monthYear.year)
+                        set(Calendar.MONTH, monthYear.month)
+                        set(Calendar.DAY_OF_MONTH, 1)
                     }
-                    val chooser = Intent.createChooser(intent, if (isUrdu) "رپورٹ شیئر کریں" else "Share Report")
-                    chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(chooser)
-                } catch (e: Exception) { e.printStackTrace() }
+
+                    PdfManager(context).generateCustomerReport(
+                        milkmanName = milkmanName.value,
+                        customer = customer,
+                        records = records,
+                        payments = payments,
+                        month = cal,
+                        isUrdu = isUrdu,
+                        previousBalance = previousBalance
+                    )
+                }
+
+                shareGeneratedPdf(context, file, isUrdu)
+            } catch (e: Exception) {
+                e.printStackTrace()
+                withContext(Dispatchers.Main) {
+                    toast(context, if (isUrdu) "رپورٹ بنانے میں مسئلہ ہوگیا" else "Couldn't generate report")
+                }
             }
         }
     }
@@ -819,41 +938,54 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     /** Generate and share a text summary for all customers for a specific month */
     fun shareAllCustomersReportForMonth(context: Context, monthYear: MonthYear) {
         viewModelScope.launch {
-            val (start, end) = monthYear.toCalendarRange()
-            val allCustomers = dao.getAllCustomers().first()
-            val records = dao.getRecordsInPeriod(start, end).first()
-            val payments = dao.getPaymentsForCustomerInRange(start, end).first()
-            val sdf = SimpleDateFormat("MMMM yyyy", Locale.getDefault())
-            val cal = Calendar.getInstance().apply {
-                set(Calendar.YEAR, monthYear.year)
-                set(Calendar.MONTH, monthYear.month)
-                set(Calendar.DAY_OF_MONTH, 1)
+            try {
+                val (start, end) = monthYear.toCalendarRange()
+                val allCustomers = dao.getAllCustomers().first()
+                val records = dao.getRecordsInPeriod(start, end).first()
+                val payments = dao.getPaymentsForCustomerInRange(start, end).first()
+                val sdf = SimpleDateFormat("MMMM yyyy", Locale.getDefault())
+                val cal = Calendar.getInstance().apply {
+                    set(Calendar.YEAR, monthYear.year)
+                    set(Calendar.MONTH, monthYear.month)
+                    set(Calendar.DAY_OF_MONTH, 1)
+                }
+                val monthLabel = sdf.format(cal.time)
+                val sb = StringBuilder("*Dodhi Report — $monthLabel*\n")
+                sb.append("=".repeat(30) + "\n\n")
+
+                // Totals are accumulated from exactly the rows printed below, so the summary
+                // always adds up to the list above it (previously a customer with only a
+                // payment was skipped in the list but still counted in the total).
+                var totalBill = 0.0
+                var totalPaid = 0.0
+                allCustomers.forEach { customer ->
+                    val custRecords = records.filter { it.customerId == customer.id && it.type != "Naga" }
+                    val custPayments = payments.filter { it.customerId == customer.id }
+                    if (custRecords.isEmpty() && custPayments.isEmpty()) return@forEach
+                    val bill = custRecords.sumOf { it.amount }
+                    val paid = custPayments.sumOf { it.amount }
+                    val liters = custRecords.sumOf { it.quantity }
+                    totalBill += bill
+                    totalPaid += paid
+                    sb.append("👤 *${customer.name}*\n")
+                    sb.append("   ${liters} L  •  Bill: ${money(bill)} Rs.  •  Paid: ${money(paid)} Rs.  •  Due: ${money(bill - paid)} Rs.\n\n")
+                }
+                sb.append("=".repeat(30) + "\n")
+                sb.append("*Total Bill: ${money(totalBill)} Rs.*\n")
+                sb.append("*Total Collected: ${money(totalPaid)} Rs.*\n")
+                sb.append("*Outstanding: ${money(totalBill - totalPaid)} Rs.*\n")
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, sb.toString())
+                }
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(Intent.createChooser(intent, "Share Monthly Report"))
+            } catch (e: Exception) {
+                e.printStackTrace()
+                withContext(Dispatchers.Main) {
+                    toast(context, "Couldn't build the monthly report")
+                }
             }
-            val monthLabel = sdf.format(cal.time)
-            val sb = StringBuilder("*Dodhi Report — $monthLabel*\n")
-            sb.append("=".repeat(30) + "\n\n")
-            allCustomers.forEach { customer ->
-                val custRecords = records.filter { it.customerId == customer.id && it.type != "Naga" }
-                val custPayments = payments.filter { it.customerId == customer.id }
-                if (custRecords.isEmpty()) return@forEach
-                val bill = custRecords.sumOf { it.amount }
-                val paid = custPayments.sumOf { it.amount }
-                val liters = custRecords.sumOf { it.quantity }
-                sb.append("👤 *${customer.name}*\n")
-                sb.append("   ${liters} L  •  Bill: ${bill.toInt()} Rs.  •  Paid: ${paid.toInt()} Rs.  •  Due: ${(bill - paid).toInt()} Rs.\n\n")
-            }
-            val totalBill = records.filter { it.type != "Naga" }.sumOf { it.amount }
-            val totalPaid = payments.sumOf { it.amount }
-            sb.append("=".repeat(30) + "\n")
-            sb.append("*Total Bill: ${totalBill.toInt()} Rs.*\n")
-            sb.append("*Total Collected: ${totalPaid.toInt()} Rs.*\n")
-            sb.append("*Outstanding: ${(totalBill - totalPaid).toInt()} Rs.*\n")
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_TEXT, sb.toString())
-            }
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(Intent.createChooser(intent, "Share Monthly Report"))
         }
     }
 }
