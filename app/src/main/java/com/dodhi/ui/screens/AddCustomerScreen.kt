@@ -39,6 +39,13 @@ fun AddCustomerScreen(viewModel: DashboardViewModel, onDismiss: () -> Unit) {
 
     var nameError by remember { mutableStateOf<String?>(null) }
     var rateError by remember { mutableStateOf<String?>(null) }
+    var quantityError by remember { mutableStateOf<String?>(null) }
+
+    // Resolved once: stringResource() can only be called from a composable context, not from
+    // the Button's onClick lambda.
+    val nameRequiredMsg = stringResource(R.string.empty_name_error)
+    val invalidRateMsg = stringResource(R.string.invalid_rate_error)
+    val invalidQuantityMsg = stringResource(R.string.invalid_quantity_error)
 
     val haptic = LocalHapticFeedback.current
     val view = LocalView.current
@@ -186,7 +193,13 @@ fun AddCustomerScreen(viewModel: DashboardViewModel, onDismiss: () -> Unit) {
                             value = rate,
                             onValueChange = { 
                                 rate = it
-                                rateError = if (it.toDoubleOrNull() == null) "Invalid rate" else null
+                                rateError = when {
+                                    it.isBlank() -> null
+                                    else -> {
+                                        val parsed = it.trim().toDoubleOrNull()
+                                        if (parsed == null || parsed <= 0.0) invalidRateMsg else null
+                                    }
+                                }
                             },
                             label = "${stringResource(R.string.rate)} (${stringResource(R.string.rupees)} / Liter)",
                             isNumber = true,
@@ -206,9 +219,14 @@ fun AddCustomerScreen(viewModel: DashboardViewModel, onDismiss: () -> Unit) {
                     Column {
                         PremiumTextField(
                             value = quantity,
-                            onValueChange = { quantity = it },
+                            onValueChange = {
+                                quantity = it
+                                quantityError = null
+                            },
                             label = "${stringResource(R.string.default_quantity)} (Liters)",
-                            isNumber = true
+                            isNumber = true,
+                            isError = quantityError != null,
+                            errorText = quantityError
                         )
                         Text(
                             text = stringResource(R.string.quantity_desc),
@@ -225,16 +243,25 @@ fun AddCustomerScreen(viewModel: DashboardViewModel, onDismiss: () -> Unit) {
 
             Button(
                 onClick = {
+                    val parsedRate = rate.trim().toDoubleOrNull()
+                    val parsedQuantity = quantity.trim().toDoubleOrNull()
                     val isNameValid = name.isNotBlank()
-                    val isRateValid = rate.toDoubleOrNull() != null
-                    
-                    if (isNameValid && isRateValid) {
-                        viewModel.addCustomer(name, rate.toDouble().coerceAtLeast(0.0), quantity.toDoubleOrNull() ?: 0.0, "Unit", locality, isProvider)
+                    // A rate of 0 makes every future record for this customer worth 0 Rs.,
+                    // and a blank/zero default quantity produces "Delivered 0 L" rows from
+                    // the Daily Run quick button — both are silently wrong money data.
+                    val isRateValid = parsedRate != null && parsedRate > 0.0
+                    val isQuantityValid = parsedQuantity != null && parsedQuantity > 0.0
+
+                    if (isNameValid && parsedRate != null && parsedQuantity != null &&
+                        parsedRate > 0.0 && parsedQuantity > 0.0
+                    ) {
+                        viewModel.addCustomer(name, parsedRate, parsedQuantity, "Unit", locality, isProvider)
                         triggerFeedback()
                         onDismiss()
                     } else {
-                        if (!isNameValid) nameError = "Name is required"
-                        if (!isRateValid) rateError = "Valid rate is required"
+                        if (!isNameValid) nameError = nameRequiredMsg
+                        if (!isRateValid) rateError = invalidRateMsg
+                        if (!isQuantityValid) quantityError = invalidQuantityMsg
                     }
                 },
                 modifier = Modifier.fillMaxWidth().height(56.dp),

@@ -150,7 +150,13 @@ class MainActivity : AppCompatActivity() {
                             )
                         }
                         composable("add_customer") { AddCustomerScreen(viewModel) { navController.popBackStack() } }
-                        composable("report") { ReportScreen(viewModel) { customerId -> navController.navigate("customer_detail/$customerId") } }
+                        composable("report") {
+                            ReportScreen(
+                                viewModel,
+                                onCustomerClick = { customerId -> navController.navigate("customer_detail/$customerId") },
+                                onBack = { navController.popBackStack() }
+                            )
+                        }
                         composable("daily_run") { DailyRunScreen(viewModel) { navController.popBackStack() } }
                         composable(
                             "customer_detail/{customerId}",

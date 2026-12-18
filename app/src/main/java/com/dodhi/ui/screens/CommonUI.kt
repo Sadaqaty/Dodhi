@@ -291,6 +291,16 @@ fun MilkSourceDialog(onDismiss: () -> Unit, onConfirm: (String, Double, Double) 
     )
 }
 
+/**
+ * Rounds a money amount to the nearest rupee.
+ *
+ * Amounts are displayed rounded, not truncated — `1000.99` must not render as `1000`.
+ */
+fun Double.roundedToRupee(): Double = kotlin.math.round(this)
+
+/** Money formatted for display: nearest rupee, no decimal part, no truncation. */
+fun Double.asRupees(): String = kotlin.math.round(this).toLong().toString()
+
 class SerratedEdgeShape(val serrationCount: Int = 25, val serrationHeight: Float = 12f) : androidx.compose.ui.graphics.Shape {
     override fun createOutline(size: androidx.compose.ui.geometry.Size, layoutDirection: androidx.compose.ui.unit.LayoutDirection, density: androidx.compose.ui.unit.Density): androidx.compose.ui.graphics.Outline {
         val path = androidx.compose.ui.graphics.Path().apply {

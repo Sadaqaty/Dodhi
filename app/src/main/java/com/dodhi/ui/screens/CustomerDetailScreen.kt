@@ -77,14 +77,16 @@ fun CustomerDetailScreen(viewModel: DashboardViewModel, customerId: Long, onBack
                 actions = {
                     var showReportDialog by remember { mutableStateOf(false) }
                     var showSettingsDialog by remember { mutableStateOf(false) }
+                    var showDeleteDialog by remember { mutableStateOf(false) }
                     val context = LocalContext.current
+                    val currentCustomer = customer
                     
                     IconButton(onClick = { showReportDialog = true }) {
                         Icon(Icons.Default.Share, contentDescription = "Generate Report")
                     }
                     
                     IconButton(onClick = {
-                        customer?.let {
+                        currentCustomer?.let {
                             val isSystemUrdu = AppCompatDelegate.getApplicationLocales().toLanguageTags().contains("ur")
                             viewModel.shareTextReportViaWhatsApp(context, it, isSystemUrdu)
                         }
@@ -104,7 +106,7 @@ fun CustomerDetailScreen(viewModel: DashboardViewModel, customerId: Long, onBack
                         ReportGenerationDialog(
                             onDismiss = { showReportDialog = false },
                             onGenerate = { type, isUrdu ->
-                                customer?.let {
+                                currentCustomer?.let {
                                     if (type == "PDF") viewModel.sharePdfReport(context, it, isUrdu)
                                     else viewModel.shareTextReport(context, it, isUrdu)
                                 }
@@ -113,24 +115,44 @@ fun CustomerDetailScreen(viewModel: DashboardViewModel, customerId: Long, onBack
                         )
                     }
 
-                    if (showSettingsDialog && customer != null) {
+                    if (showSettingsDialog && currentCustomer != null) {
                         CustomerSettingsDialog(
-                            customer = customer!!,
+                            customer = currentCustomer,
                             onDismiss = { showSettingsDialog = false },
                             onSave = { qty, rate ->
-                                viewModel.updateCustomerSettings(customer!!, qty, rate)
+                                viewModel.updateCustomerSettings(currentCustomer, qty, rate)
                                 showSettingsDialog = false
                             }
                         )
                     }
 
-                    IconButton(onClick = { 
-                        customer?.let { 
-                            viewModel.deleteCustomer(it)
-                            onBack()
-                        }
-                    }) {
+                    // Deleting is permanent and this icon sits right next to Settings in the
+                    // app bar — a mis-tap used to wipe the customer (and, because there were
+                    // no foreign keys, leave their records orphaned in the report totals).
+                    IconButton(onClick = { showDeleteDialog = true }) {
                         Icon(Icons.Default.Delete, contentDescription = stringResource(R.string.delete_customer), tint = Color.Red)
+                    }
+
+                    if (showDeleteDialog && currentCustomer != null) {
+                        AlertDialog(
+                            onDismissRequest = { showDeleteDialog = false },
+                            title = { Text(stringResource(R.string.confirm_delete_title), fontWeight = FontWeight.Bold) },
+                            text = { Text(stringResource(R.string.confirm_delete_message)) },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    showDeleteDialog = false
+                                    viewModel.deleteCustomer(currentCustomer)
+                                    onBack()
+                                }) {
+                                    Text(stringResource(R.string.delete_customer), color = Color.Red, fontWeight = FontWeight.Bold)
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { showDeleteDialog = false }) {
+                                    Text(stringResource(R.string.cancel), color = Color.Gray)
+                                }
+                            }
+                        )
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = GrassGreen, titleContentColor = Color.White, navigationIconContentColor = Color.White, actionIconContentColor = Color.White)
@@ -186,15 +208,15 @@ fun PremiumBillHeader(customer: Customer, viewModel: DashboardViewModel) {
     val rupees = stringResource(R.string.rupees)
     
     val balanceColor = when {
-        balance == 0.0 -> Color.Gray
+        balance.roundedToRupee() == 0.0 -> Color.Gray
         customer.isProvider -> if (balance > 0) Color(0xFFD32F2F) else Color(0xFF2E7D32)
         else -> if (balance > 0) Color(0xFF2E7D32) else Color(0xFFD32F2F)
     }
 
     val balanceLabel = when {
-        balance == 0.0 -> "Settled"
-        customer.isProvider -> if (balance > 0) "To Give" else "Overpaid"
-        else -> if (balance > 0) "To Receive" else "Advance"
+        balance.roundedToRupee() == 0.0 -> stringResource(R.string.settled)
+        customer.isProvider -> if (balance > 0) stringResource(R.string.to_give) else stringResource(R.string.overpaid)
+        else -> if (balance > 0) stringResource(R.string.to_receive) else stringResource(R.string.advance)
     }
 
     Card(
@@ -214,12 +236,12 @@ fun PremiumBillHeader(customer: Customer, viewModel: DashboardViewModel) {
                 // Column 2: Bill
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("Monthly Bill", color = Color.Gray, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    Text("${monthlyBill.toInt()} $rupees", fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, color = EarthBrown)
+                    Text("${monthlyBill.asRupees()} $rupees", fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, color = EarthBrown)
                 }
                 // Column 3: Balance
                 Column(horizontalAlignment = Alignment.End) {
                     Text("Remaining", color = Color.Gray, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    Text("${kotlin.math.abs(balance).toInt()} $rupees", fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, color = balanceColor)
+                    Text("${kotlin.math.abs(balance).asRupees()} $rupees", fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, color = balanceColor)
                     Text(balanceLabel.uppercase(), fontSize = 9.sp, fontWeight = FontWeight.Black, color = balanceColor)
                 }
             }
@@ -231,7 +253,7 @@ fun PremiumBillHeader(customer: Customer, viewModel: DashboardViewModel) {
             // Sub-info: Rate
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("Rate per Liter:", color = Color.Gray, fontSize = 12.sp)
-                Text("${(customer.customRate ?: customer.rate).toInt()} $rupees", fontWeight = FontWeight.Bold, color = EarthBrown, fontSize = 12.sp)
+                Text("${(customer.customRate ?: customer.rate).asRupees()} $rupees", fontWeight = FontWeight.Bold, color = EarthBrown, fontSize = 12.sp)
             }
         }
     }
@@ -240,6 +262,7 @@ fun PremiumBillHeader(customer: Customer, viewModel: DashboardViewModel) {
 @Composable
 fun QuickPaymentEntry(customer: Customer, viewModel: DashboardViewModel) {
     var amount by remember { mutableStateOf("") }
+    var amountError by remember { mutableStateOf(false) }
     
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -254,15 +277,25 @@ fun QuickPaymentEntry(customer: Customer, viewModel: DashboardViewModel) {
             Box(modifier = Modifier.weight(1f)) {
                 PremiumTextField(
                     value = amount, 
-                    onValueChange = { amount = it }, 
+                    onValueChange = { 
+                        amount = it
+                        amountError = false
+                    }, 
                     label = "Add Payment (${stringResource(R.string.rupees)})",
-                    isNumber = true
+                    isNumber = true,
+                    isError = amountError,
+                    errorText = if (amountError) stringResource(R.string.invalid_amount_error) else null
                 )
             }
             Button(
                 onClick = {
-                    if (amount.isNotEmpty()) {
-                        viewModel.addPayment(customer.id, amount.toDoubleOrNull() ?: 0.0)
+                    val parsed = amount.trim().toDoubleOrNull()
+                    if (parsed == null || parsed <= 0.0) {
+                        // A blank/garbled value used to insert a 0-amount payment row that
+                        // then showed up in the khata forever.
+                        amountError = true
+                    } else {
+                        viewModel.addPayment(customer.id, parsed)
                         amount = ""
                     }
                 },
@@ -279,18 +312,53 @@ fun QuickPaymentEntry(customer: Customer, viewModel: DashboardViewModel) {
 fun CustomerSettingsDialog(customer: Customer, onDismiss: () -> Unit, onSave: (Double, Double?) -> Unit) {
     var dailyQuantity by remember { mutableStateOf(customer.defaultQuantity.toString()) }
     var rate by remember { mutableStateOf((customer.customRate ?: customer.rate).toString()) }
+    var quantityError by remember { mutableStateOf(false) }
+    var rateError by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Customer Settings", fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                PremiumTextField(value = dailyQuantity, onValueChange = { dailyQuantity = it }, label = "Daily Quantity (L)", isNumber = true)
-                PremiumTextField(value = rate, onValueChange = { rate = it }, label = "Rate per Liter (${stringResource(R.string.rupees)})", isNumber = true)
+                PremiumTextField(
+                    value = dailyQuantity,
+                    onValueChange = {
+                        dailyQuantity = it
+                        quantityError = false
+                    },
+                    label = "Daily Quantity (L)",
+                    isNumber = true,
+                    isError = quantityError,
+                    errorText = if (quantityError) stringResource(R.string.invalid_quantity_error) else null
+                )
+                PremiumTextField(
+                    value = rate,
+                    onValueChange = {
+                        rate = it
+                        rateError = false
+                    },
+                    label = "Rate per Liter (${stringResource(R.string.rupees)})",
+                    isNumber = true,
+                    isError = rateError,
+                    errorText = if (rateError) stringResource(R.string.invalid_rate_error) else null
+                )
             }
         },
         confirmButton = {
-            Button(onClick = { onSave(dailyQuantity.toDoubleOrNull() ?: 0.0, rate.toDoubleOrNull()) }, colors = ButtonDefaults.buttonColors(containerColor = GrassGreen)) {
+            Button(
+                onClick = {
+                    val parsedQty = dailyQuantity.trim().toDoubleOrNull()
+                    val parsedRate = rate.trim().toDoubleOrNull()
+                    quantityError = parsedQty == null || parsedQty < 0.0
+                    // An unparseable rate used to be sent as `null`, which silently reset the
+                    // customer's custom rate back to the base rate.
+                    rateError = parsedRate == null || parsedRate <= 0.0
+                    if (parsedQty != null && parsedRate != null && !quantityError && !rateError) {
+                        onSave(parsedQty, parsedRate)
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = GrassGreen)
+            ) {
                 Text("Save", color = Color.White)
             }
         },

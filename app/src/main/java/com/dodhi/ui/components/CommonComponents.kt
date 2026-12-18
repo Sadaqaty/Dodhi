@@ -29,7 +29,7 @@ fun PremiumTextField(
         isError = isError,
         supportingText = errorText?.let { { Text(it, color = MaterialTheme.colorScheme.error) } },
         shape = MaterialTheme.shapes.medium,
-        keyboardOptions = if (isNumber) KeyboardOptions(keyboardType = KeyboardType.Number) else KeyboardOptions.Default,
+        keyboardOptions = if (isNumber) KeyboardOptions(keyboardType = KeyboardType.Decimal) else KeyboardOptions.Default,
         colors = OutlinedTextFieldDefaults.colors(
             focusedBorderColor = GrassGreen,
             unfocusedBorderColor = NatureGreen.copy(alpha = 0.5f),

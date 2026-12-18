@@ -24,13 +24,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Backup
 import java.text.SimpleDateFormat
 import java.util.*
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ReportScreen(viewModel: DashboardViewModel, onCustomerClick: (Long) -> Unit) {
+fun ReportScreen(viewModel: DashboardViewModel, onCustomerClick: (Long) -> Unit, onBack: () -> Unit = {}) {
     val customers by viewModel.customers.collectAsState()
     val summary by viewModel.getCollectionSummary().collectAsState(initial = null)
     val dailyVolume by viewModel.getDailyVolumeInRange().collectAsState(initial = emptyList())
@@ -40,9 +41,17 @@ fun ReportScreen(viewModel: DashboardViewModel, onCustomerClick: (Long) -> Unit)
         topBar = {
             CenterAlignedTopAppBar(
                 title = { Text(stringResource(R.string.reports), fontWeight = FontWeight.Bold) },
+                navigationIcon = {
+                    // Every other screen has a back arrow; without one this screen relies on
+                    // the system gesture, which is invisible to the user.
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.Default.ArrowBack, contentDescription = stringResource(R.string.back), tint = Color.White)
+                    }
+                },
                 colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
                     containerColor = GrassGreen,
-                    titleContentColor = Color.White
+                    titleContentColor = Color.White,
+                    navigationIconContentColor = Color.White
                 ),
                 actions = {
                     IconButton(onClick = { viewModel.exportDataBackup(context) }) {
@@ -147,14 +156,14 @@ fun ProfitBanner(summary: DashboardViewModel.CollectionSummary?) {
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "${netProfit.toInt()} ${stringResource(R.string.rupees)}",
+                text = "${netProfit.asRupees()} ${stringResource(R.string.rupees)}",
                 color = Color.White,
                 fontSize = 36.sp,
                 fontWeight = FontWeight.ExtraBold
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "${stringResource(R.string.sales_label)}: ${(summary?.totalSales ?: 0.0).toInt()}  •  ${stringResource(R.string.purchases_label)}: ${(summary?.totalPurchases ?: 0.0).toInt()}",
+                text = "${stringResource(R.string.sales_label)}: ${(summary?.totalSales ?: 0.0).asRupees()}  •  ${stringResource(R.string.purchases_label)}: ${(summary?.totalPurchases ?: 0.0).asRupees()}",
                 color = Color.White.copy(alpha = 0.8f),
                 fontSize = 12.sp
             )
@@ -245,7 +254,7 @@ fun CashFlowSection(summary: DashboardViewModel.CollectionSummary?) {
                         Text(stringResource(R.string.from_customers), fontSize = 10.sp, color = Color.Gray)
                     }
                     Text(
-                        text = "${toCollect.toInt()} ${stringResource(R.string.rupees)}",
+                        text = "${toCollect.asRupees()} ${stringResource(R.string.rupees)}",
                         fontSize = 20.sp,
                         fontWeight = FontWeight.ExtraBold,
                         color = if (toCollect > 0) Color(0xFFD32F2F) else GrassGreen
@@ -280,7 +289,7 @@ fun CashFlowSection(summary: DashboardViewModel.CollectionSummary?) {
                         Text(stringResource(R.string.to_providers), fontSize = 10.sp, color = Color.Gray)
                     }
                     Text(
-                        text = "${toPay.toInt()} ${stringResource(R.string.rupees)}",
+                        text = "${toPay.asRupees()} ${stringResource(R.string.rupees)}",
                         fontSize = 20.sp,
                         fontWeight = FontWeight.ExtraBold,
                         color = if (toPay > 0) ClayTerracotta else GrassGreen
@@ -374,15 +383,23 @@ fun PremiumReportCard(customer: com.dodhi.data.model.Customer, total: Double, ba
             }
             Column(horizontalAlignment = Alignment.End) {
                 Text(
-                    text = "${total.toInt()} ${stringResource(R.string.rupees)}",
+                    text = "${total.asRupees()} ${stringResource(R.string.rupees)}",
                     fontWeight = FontWeight.ExtraBold,
                     color = if (customer.isProvider) ClayTerracotta else GrassGreen
                 )
                 Text(
-                    text = "${balance.toInt()} ${stringResource(R.string.rupees)}",
+                    // Same semantics as the dashboard card: for a consumer, a positive
+                    // balance is money owed TO the Dodhi (green); for a provider it is money
+                    // the Dodhi still owes (red). Showing it inverted here made the same
+                    // number green on one screen and red on another.
+                    text = "${kotlin.math.abs(balance).asRupees()} ${stringResource(R.string.rupees)}",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = if (balance > 0) Color(0xFFD32F2F) else Color(0xFF2E7D32)
+                    color = when {
+                        balance.roundedToRupee() == 0.0 -> Color.Gray
+                        customer.isProvider -> if (balance > 0) Color(0xFFD32F2F) else Color(0xFF2E7D32)
+                        else -> if (balance > 0) Color(0xFF2E7D32) else Color(0xFFD32F2F)
+                    }
                 )
             }
 

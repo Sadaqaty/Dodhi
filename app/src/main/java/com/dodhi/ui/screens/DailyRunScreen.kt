@@ -41,7 +41,6 @@ import com.dodhi.ui.theme.ClayTerracotta
 @Composable
 fun DailyRunScreen(viewModel: DashboardViewModel, onBack: () -> Unit) {
     val customers by viewModel.customers.collectAsState(initial = emptyList())
-    val progress by viewModel.getDailyProgress().collectAsState(initial = DashboardViewModel.Progress(0.0, 0.0))
     val selectedDate by viewModel.selectedDate.collectAsState()
     val context = LocalContext.current
 
@@ -53,19 +52,22 @@ fun DailyRunScreen(viewModel: DashboardViewModel, onBack: () -> Unit) {
     val dateFormatter = remember { SimpleDateFormat("EEEE, d MMMM", Locale.getDefault()) }
     val dateString = dateFormatter.format(selectedDate.time)
 
-    val datePickerDialog = DatePickerDialog(
-        context,
-        { _, year, month, dayOfMonth ->
-            val cal = Calendar.getInstance().apply {
-                set(year, month, dayOfMonth)
-            }
-            viewModel.setSelectedDate(cal)
-        },
-        selectedDate.get(Calendar.YEAR),
-        selectedDate.get(Calendar.MONTH),
-        selectedDate.get(Calendar.DAY_OF_MONTH)
-    )
-    
+    // Rebuilt whenever the selected day changes so the picker opens on that day.
+    val datePickerDialog = remember(selectedDate) {
+        DatePickerDialog(
+            context,
+            { _, year, month, dayOfMonth ->
+                val cal = Calendar.getInstance().apply {
+                    set(year, month, dayOfMonth)
+                }
+                viewModel.setSelectedDate(cal)
+            },
+            selectedDate.get(Calendar.YEAR),
+            selectedDate.get(Calendar.MONTH),
+            selectedDate.get(Calendar.DAY_OF_MONTH)
+        )
+    }
+
     val providers = customers.filter { it.isProvider }
     val consumers = customers.filter { !it.isProvider }
 
@@ -77,6 +79,11 @@ fun DailyRunScreen(viewModel: DashboardViewModel, onBack: () -> Unit) {
     val sortedConsumers = remember(consumers, dailyRecords) {
         consumers.sortedBy { customer -> dailyRecords.any { it.customerId == customer.id } }
     }
+
+    // Built once (and whenever the day changes) instead of on every recomposition, so the
+    // underlying Room flow is not restarted while the user scrolls.
+    val progressFlow = remember(selectedDate) { viewModel.getDailyProgress() }
+    val progress by progressFlow.collectAsState(initial = DashboardViewModel.Progress(0.0, 0.0))
 
     var selectedTabIndex by remember { mutableStateOf(0) }
     val tabs = listOf(stringResource(R.string.providers), stringResource(R.string.consumers))
@@ -120,7 +127,11 @@ fun DailyRunScreen(viewModel: DashboardViewModel, onBack: () -> Unit) {
                     }
                     Spacer(modifier = Modifier.height(8.dp))
                     LinearProgressIndicator(
-                        progress = (if (progress.expected > 0) progress.delivered / progress.expected else 0.0).toFloat(),
+                        progress = (if (progress.expected > 0) progress.delivered / progress.expected else 0.0)
+                            .toFloat()
+                            // Extra milk can push delivered above expected; the bar must stay
+                            // in [0, 1] instead of silently showing a full bar.
+                            .coerceIn(0f, 1f),
                         modifier = Modifier.fillMaxWidth().height(8.dp),
                         color = GrassGreen,
                         trackColor = Color.LightGray
@@ -154,7 +165,10 @@ fun DailyRunScreen(viewModel: DashboardViewModel, onBack: () -> Unit) {
             ) {
                 val currentList = if (selectedTabIndex == 0) sortedProviders else sortedConsumers
                 
-                items(currentList) { customer ->
+                // A key is required: without it LazyColumn reuses the composition of a
+                // *position*, so after the list re-sorts a row keeps the previous customer's
+                // remembered edit state and can save the wrong quantity.
+                items(currentList, key = { it.id }) { customer ->
                     RouteCustomerRow(customer, viewModel)
                 }
             }
@@ -170,11 +184,14 @@ fun RouteCustomerRow(customer: Customer, viewModel: DashboardViewModel) {
     val isNaga = record?.type == "Naga"
     val isDelivered = record?.type == "Delivered"
 
-    var customQty by remember { mutableStateOf(customer.defaultQuantity.toString()) }
-    var isEditing by remember { mutableStateOf(false) }
+    // Keyed on the customer id: if the list re-sorts while this row is composed, the state
+    // must follow the customer rather than stay attached to the slot.
+    var customQty by remember(customer.id) { mutableStateOf(customer.defaultQuantity.toString()) }
+    var isEditing by remember(customer.id) { mutableStateOf(false) }
+    var qtyError by remember(customer.id) { mutableStateOf(false) }
 
     // When entering edit mode pre-fill with recorded qty
-    LaunchedEffect(isEditing) {
+    LaunchedEffect(isEditing, customer.id, record?.quantity) {
         if (isEditing && record != null) customQty = record.quantity.toString()
     }
 
@@ -238,16 +255,26 @@ fun RouteCustomerRow(customer: Customer, viewModel: DashboardViewModel) {
                     if (isEditing) {
                         OutlinedTextField(
                             value = customQty,
-                            onValueChange = { customQty = it },
+                            onValueChange = {
+                                customQty = it
+                                qtyError = false
+                            },
+                            // Decimal (not Number): KeyboardType.Number has no decimal
+                            // separator, so 5.5 L / 47.5 Rs. could not be typed at all.
                             keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                                keyboardType = androidx.compose.ui.text.input.KeyboardType.Number
+                                keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal
                             ),
-                            modifier = Modifier.width(110.dp).height(55.dp),
+                            isError = qtyError,
+                            supportingText = if (qtyError) {
+                                { Text(stringResource(R.string.invalid_quantity_error), fontSize = 10.sp, color = MaterialTheme.colorScheme.error) }
+                            } else null,
+                            modifier = Modifier.width(130.dp).heightIn(min = 55.dp),
                             textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp),
                             label = { Text("Liters", fontSize = 11.sp) },
                             colors = OutlinedTextFieldDefaults.colors(
                                 unfocusedBorderColor = Color.LightGray,
-                                focusedBorderColor = EarthBrown
+                                focusedBorderColor = EarthBrown,
+                                errorBorderColor = Color(0xFFB71C1C)
                             )
                         )
                     } else {
@@ -289,14 +316,23 @@ fun RouteCustomerRow(customer: Customer, viewModel: DashboardViewModel) {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         IconButton(
                             onClick = {
-                                val qty = customQty.toDoubleOrNull() ?: 0.0
-                                if (qty <= 0.0) {
-                                    viewModel.markDelivered(customer, "Naga", 0.0)
-                                } else {
-                                    viewModel.markDelivered(customer, "Delivered", qty)
+                                val qty = customQty.toDoubleOrNull()
+                                when {
+                                    // Blank / unparseable input must NOT be recorded as Naga
+                                    // (a zero-delivery day) — that silently corrupts the day's
+                                    // ledger and the off-day statistics.
+                                    qty == null || qty < 0.0 -> qtyError = true
+                                    qty == 0.0 -> {
+                                        viewModel.markDelivered(customer, "Naga", 0.0)
+                                        triggerFeedback()
+                                        isEditing = false
+                                    }
+                                    else -> {
+                                        viewModel.markDelivered(customer, "Delivered", qty)
+                                        triggerFeedback()
+                                        isEditing = false
+                                    }
                                 }
-                                triggerFeedback()
-                                isEditing = false
                             }
                         ) {
                             Icon(Icons.Default.CheckCircle, contentDescription = "Save", tint = GrassGreen, modifier = Modifier.size(32.dp))
@@ -332,7 +368,7 @@ fun RouteCustomerRow(customer: Customer, viewModel: DashboardViewModel) {
                             modifier = Modifier.defaultMinSize(minWidth = 1.dp, minHeight = 1.dp)
                         ) {
                             Text(
-                                text = if (AppCompatDelegate.getApplicationLocales().toLanguageTags().contains("ur")) "دودھ دیا" else "Delivered",
+                                text = stringResource(R.string.delivered),
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 13.sp

@@ -67,19 +67,22 @@ fun DashboardScreen(
     onAboutClick: () -> Unit
 ) {
     var showSettingsSheet by remember { mutableStateOf(false) }
-    var showLanguagePicker by remember { mutableStateOf(false) }
-    var showTour by remember { mutableStateOf(false) }
 
     val milkmanName by viewModel.milkmanName.collectAsState()
     val prefs = androidx.compose.ui.platform.LocalContext.current.getSharedPreferences("dodhi_prefs", android.content.Context.MODE_PRIVATE)
 
-    // Check if it's first time
-    LaunchedEffect(Unit) {
-        val isFirstTime = prefs.getBoolean("is_first_time", true)
-        if (isFirstTime) {
-            showLanguagePicker = true
-        }
-    }
+    // First-run flow.
+    //
+    // Changing the locale recreates the Activity (AppCompat 1.6 back-port, and the platform
+    // does the same on API 33+), so plain `remember` state is wiped mid-flow. That used to
+    // make the language picker reappear after the user had just picked a language, and the
+    // tour never showed. Both steps are therefore driven from persisted prefs instead:
+    //   - language chosen  -> "language_tag"
+    //   - tour completed   -> is_first_time = false
+    // Existing users already have is_first_time=false, so they never see the picker again.
+    val isFirstTime = prefs.getBoolean("is_first_time", true)
+    var showLanguagePicker by remember { mutableStateOf(isFirstTime && !prefs.contains("language_tag")) }
+    var showTour by remember { mutableStateOf(isFirstTime && prefs.contains("language_tag")) }
 
     // Refresh to today on entry to ensure totals/actions are correct
     LaunchedEffect(Unit) {
@@ -259,6 +262,9 @@ fun DashboardScreen(
         if (showLanguagePicker) {
             LanguagePickerDialog(
                 onSelectLanguage = { languageTag ->
+                    // Persist BEFORE switching locales: the locale change recreates the
+                    // Activity, and only a persisted flag survives that.
+                    prefs.edit().putString("language_tag", languageTag).apply()
                     AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(languageTag))
                     showLanguagePicker = false
                     showTour = true
@@ -481,7 +487,7 @@ fun AppTourDialog(
                 ) {
                     if (step > 0) {
                         TextButton(onClick = { step-- }) {
-                            Text("← " + stringResource(R.string.next), color = Color.Gray)
+                            Text("← " + stringResource(R.string.back), color = Color.Gray)
                         }
                     } else {
                         TextButton(onClick = onFinish) {
@@ -523,15 +529,15 @@ fun PremiumCustomerSummaryCard(customer: Customer, viewModel: DashboardViewModel
     //   Consumer (we sell to them): balance > 0 means they OWE us → GREEN (good for us)
     //   Provider (we buy from them): balance > 0 means we OWE them → RED (we must pay)
     val balanceColor = when {
-        balance == 0.0 -> EarthBrown.copy(alpha = 0.5f)
+        balance.roundedToRupee() == 0.0 -> EarthBrown.copy(alpha = 0.5f)
         customer.isProvider -> if (balance > 0) Color(0xFFD32F2F) else Color(0xFF2E7D32)
         else -> if (balance > 0) Color(0xFF2E7D32) else Color(0xFFD32F2F)
     }
     
     val balanceLabel = when {
-        balance == 0.0 -> "Clear"
-        customer.isProvider -> if (balance > 0) "To Give" else "Overpaid"
-        else -> if (balance > 0) "To Receive" else "Advance"
+        balance.roundedToRupee() == 0.0 -> stringResource(R.string.clear)
+        customer.isProvider -> if (balance > 0) stringResource(R.string.to_give) else stringResource(R.string.overpaid)
+        else -> if (balance > 0) stringResource(R.string.to_receive) else stringResource(R.string.advance)
     }
 
     Card(
@@ -563,7 +569,7 @@ fun PremiumCustomerSummaryCard(customer: Customer, viewModel: DashboardViewModel
             }
             Column(horizontalAlignment = Alignment.End) {
                 Text(
-                    text = "${kotlin.math.abs(balance).toInt()} ${stringResource(R.string.rupees)}",
+                    text = "${kotlin.math.abs(balance).asRupees()} ${stringResource(R.string.rupees)}",
                     fontWeight = FontWeight.ExtraBold,
                     fontSize = 18.sp,
                     color = balanceColor

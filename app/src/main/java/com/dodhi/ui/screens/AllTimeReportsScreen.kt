@@ -221,14 +221,14 @@ fun MonthReportCard(
                         }
                     }
                     Spacer(modifier = Modifier.height(12.dp))
-                    Text("Bill: ${summary.totalAmount.toInt()} ${stringResource(R.string.rupees)}  •  Paid: ${summary.totalPaid.toInt()} ${stringResource(R.string.rupees)}",
+                    Text("Bill: ${summary.totalAmount.asRupees()} ${stringResource(R.string.rupees)}  •  Paid: ${summary.totalPaid.asRupees()} ${stringResource(R.string.rupees)}",
                         fontSize = 13.sp, color = Color.Gray)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     val balance = summary.balance
                     Column(horizontalAlignment = Alignment.End) {
                         Text(
-                            "${kotlin.math.abs(balance).toInt()} ${stringResource(R.string.rupees)}",
+                            "${kotlin.math.abs(balance).asRupees()} ${stringResource(R.string.rupees)}",
                             fontWeight = FontWeight.Bold,
                             fontSize = 16.sp,
                             color = if (balance > 0) Color(0xFF2E7D32) else if (balance < 0) Color(0xFFD32F2F) else Color.Gray
@@ -255,7 +255,30 @@ fun MonthReportCard(
         val totalLiters = delivered.sumOf { it.quantity }
         val totalAmount = delivered.sumOf { it.amount }
 
-        if (records.isEmpty()) return@MonthReportCard
+        // Don't silently render an empty gap: with a customer filter active the month list
+        // comes from *all* customers, so a month where this customer has nothing would leave
+        // a blank card and look like a broken filter.
+        if (records.isEmpty()) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                elevation = CardDefaults.cardElevation(1.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(16.dp).fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(monthLabel, fontWeight = FontWeight.Bold, fontSize = 18.sp, color = ClayTerracotta)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(stringResource(R.string.no_records), fontSize = 13.sp, color = Color.Gray)
+                    }
+                    Icon(Icons.Default.KeyboardArrowRight, contentDescription = null, tint = Color.LightGray)
+                }
+            }
+            return@MonthReportCard
+        }
 
         Card(
             modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
@@ -286,7 +309,7 @@ fun MonthReportCard(
                             }
                         }
                     }
-                    Text("Bill: ${totalAmount.toInt()} ${stringResource(R.string.rupees)}", fontSize = 13.sp, color = Color.Gray)
+                    Text("Bill: ${totalAmount.asRupees()} ${stringResource(R.string.rupees)}", fontSize = 13.sp, color = Color.Gray)
                 }
                 Icon(Icons.Default.KeyboardArrowRight, contentDescription = null, tint = Color.LightGray)
             }
@@ -348,14 +371,14 @@ fun MonthDetailView(
                         Spacer(modifier = Modifier.height(12.dp))
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             SummaryStatColumn(stringResource(R.string.total_liters), "${summary.totalLiters} L", GrassGreen)
-                            SummaryStatColumn(stringResource(R.string.total_bill), "${summary.totalAmount.toInt()} ${stringResource(R.string.rupees)}", Color.White)
-                            SummaryStatColumn(stringResource(R.string.collected), "${summary.totalPaid.toInt()} ${stringResource(R.string.rupees)}", Color(0xFF80CBC4))
+                            SummaryStatColumn(stringResource(R.string.total_bill), "${summary.totalAmount.asRupees()} ${stringResource(R.string.rupees)}", Color.White)
+                            SummaryStatColumn(stringResource(R.string.collected), "${summary.totalPaid.asRupees()} ${stringResource(R.string.rupees)}", Color(0xFF80CBC4))
                         }
                         Spacer(modifier = Modifier.height(8.dp))
                         val balance = summary.balance
                         Text(
-                            text = if (balance > 0) "${stringResource(R.string.outstanding)}: ${balance.toInt()} ${stringResource(R.string.rupees)}"
-                                   else if (balance < 0) "${stringResource(R.string.overpaid)}: ${kotlin.math.abs(balance).toInt()} ${stringResource(R.string.rupees)}"
+                            text = if (balance > 0) "${stringResource(R.string.outstanding)}: ${balance.asRupees()} ${stringResource(R.string.rupees)}"
+                                   else if (balance < 0) "${stringResource(R.string.overpaid)}: ${kotlin.math.abs(balance).asRupees()} ${stringResource(R.string.rupees)}"
                                    else stringResource(R.string.settled),
                             color = if (balance > 0) Color(0xFFFFCC80) else Color(0xFF80CBC4),
                             fontWeight = FontWeight.Bold,
@@ -393,7 +416,7 @@ fun MonthDetailView(
                         Column(modifier = Modifier.padding(14.dp)) {
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text(customer.name, fontWeight = FontWeight.Bold, color = ClayTerracotta)
-                                Text("${delivered.sumOf { it.amount }.toInt()} ${stringResource(R.string.rupees)}", fontWeight = FontWeight.Bold, color = HeritageOlive)
+                                Text("${delivered.sumOf { it.amount }.asRupees()} ${stringResource(R.string.rupees)}", fontWeight = FontWeight.Bold, color = HeritageOlive)
                             }
                             Text("${delivered.sumOf { it.quantity }} L${if (nagas > 0) "  •  $nagas Naga" else ""}",
                                 fontSize = 13.sp, color = Color.Gray)
@@ -437,7 +460,7 @@ fun MonthDetailView(
                         val nagas = records.count { it.type == "Naga" }
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             SummaryStatColumn(stringResource(R.string.total_liters), "${delivered.sumOf { it.quantity }} L", GrassGreen)
-                            SummaryStatColumn(stringResource(R.string.total_bill), "${delivered.sumOf { it.amount }.toInt()} ${stringResource(R.string.rupees)}", Color.White)
+                            SummaryStatColumn(stringResource(R.string.total_bill), "${delivered.sumOf { it.amount }.asRupees()} ${stringResource(R.string.rupees)}", Color.White)
                             SummaryStatColumn(stringResource(R.string.naga_days), "$nagas", Color(0xFFFFCC80))
                         }
                         Spacer(modifier = Modifier.height(12.dp))
@@ -483,7 +506,7 @@ fun MonthDetailView(
                         if (!isNaga) {
                             Column(horizontalAlignment = Alignment.End) {
                                 Text("${record.quantity} L", fontWeight = FontWeight.Bold, color = HeritageOlive)
-                                Text("${record.amount.toInt()} ${stringResource(R.string.rupees)}", fontSize = 13.sp, color = Color.Gray)
+                                Text("${record.amount.asRupees()} ${stringResource(R.string.rupees)}", fontSize = 13.sp, color = Color.Gray)
                             }
                         } else {
                             Text("0 L", color = Color(0xFFB71C1C), fontWeight = FontWeight.Bold)
@@ -496,7 +519,11 @@ fun MonthDetailView(
     }
 }
 
-/** Helper to make the period flow accessible from the screen */
+/**
+ * Helper to make the period flow accessible from the screen.
+ * Kept in sync with `DashboardViewModel.MonthYear.toCalendarRange()`: half-open range ending
+ * at 00:00:00.000 of the first day of the *next* month.
+ */
 fun DashboardViewModel.MonthYear.toCalendarRange(): Pair<Long, Long> {
     val cal = Calendar.getInstance().apply {
         set(Calendar.YEAR, year)
@@ -505,8 +532,7 @@ fun DashboardViewModel.MonthYear.toCalendarRange(): Pair<Long, Long> {
         set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
     }
     val start = cal.timeInMillis
-    cal.set(Calendar.DAY_OF_MONTH, cal.getActualMaximum(Calendar.DAY_OF_MONTH))
-    cal.set(Calendar.HOUR_OF_DAY, 23); cal.set(Calendar.MINUTE, 59)
+    cal.add(Calendar.MONTH, 1)
     return Pair(start, cal.timeInMillis)
 }
 
