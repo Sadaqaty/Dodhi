@@ -21,6 +21,28 @@ interface DodhiDao {
     @Delete
     suspend fun deleteCustomer(customer: Customer)
 
+    @Query("DELETE FROM delivery_records WHERE customerId = :customerId")
+    suspend fun deleteRecordsForCustomer(customerId: Long)
+
+    @Query("DELETE FROM payments WHERE customerId = :customerId")
+    suspend fun deletePaymentsForCustomer(customerId: Long)
+
+    /**
+     * Deletes a customer **together with their delivery records and payments**.
+     *
+     * The entities have no foreign keys, so a plain `deleteCustomer()` left orphaned rows
+     * behind: they were still summed by `getMonthSummary`, `getCollectionSummary` and the
+     * exported reports, so totals no longer matched the (now shorter) customer list. For a
+     * provider it was worse — `providerIds` is derived from the surviving customers, so the
+     * orphaned purchase rows were re-counted as *sales*, corrupting net profit.
+     */
+    @Transaction
+    suspend fun deleteCustomerWithHistory(customer: Customer) {
+        deleteRecordsForCustomer(customer.id)
+        deletePaymentsForCustomer(customer.id)
+        deleteCustomer(customer)
+    }
+
     @Query("SELECT * FROM delivery_records WHERE customerId = :customerId ORDER BY date DESC")
     fun getRecordsForCustomer(customerId: Long): Flow<List<DeliveryRecord>>
 
@@ -30,7 +52,7 @@ interface DodhiDao {
     @Query("SELECT * FROM delivery_records WHERE date >= :start AND date < :end")
     fun getRecordsInPeriod(start: Long, end: Long): Flow<List<DeliveryRecord>>
 
-    @Query("SELECT * FROM delivery_records WHERE customerId = :customerId AND date = :date LIMIT 1")
+    @Query("SELECT * FROM delivery_records WHERE customerId = :customerId AND date = :date ORDER BY id DESC LIMIT 1")
     suspend fun getRecordForCustomerOnDate(customerId: Long, date: Long): DeliveryRecord?
 
     // Payments
@@ -46,7 +68,7 @@ interface DodhiDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMilkSource(source: MilkSource)
-    @Query("SELECT * FROM payments WHERE date BETWEEN :start AND :end")
+    @Query("SELECT * FROM payments WHERE date >= :start AND date < :end")
     fun getPaymentsForCustomerInRange(start: Long, end: Long): Flow<List<Payment>>
 
     @Query("SELECT * FROM milk_sources WHERE date BETWEEN :start AND :end")
@@ -59,6 +81,9 @@ interface DodhiDao {
 
     @Query("SELECT * FROM delivery_records ORDER BY date DESC")
     fun getAllRecords(): Flow<List<DeliveryRecord>>
+
+    @Query("SELECT * FROM payments")
+    fun getAllPayments(): Flow<List<Payment>>
 
     @Query("SELECT * FROM customers")
     suspend fun getAllCustomersSync(): List<Customer>

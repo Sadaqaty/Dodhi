@@ -24,17 +24,24 @@ data class BackupData(
             if (payment.customerId !in customerIds) return "Payment references unknown customer ID: ${payment.customerId}"
             if (payment.amount < 0) return "Found negative payment amount for customer ID: ${payment.customerId}"
         }
+        milkSources?.forEach { source ->
+            if (source.farmerName.isBlank()) return "Found milk source with empty farmer name"
+            if (source.quantity < 0) return "Found negative quantity for milk source: ${source.farmerName}"
+            if (source.rate < 0) return "Found negative rate for milk source: ${source.farmerName}"
+        }
         return null
     }
 
-    fun withResetIds(): BackupData {
-        return BackupData(
-            customers = customers?.map { it.copy(id = 0) },
-            transactions = transactions?.map { it.copy(id = 0, customerId = 0) },
-            payments = payments?.map { it.copy(id = 0, customerId = 0) },
-            milkSources = milkSources?.map { it.copy(id = 0) },
-            timestamp = timestamp,
-            version = version
-        )
+    /**
+     * True when the backup was produced by a newer app version than the one reading it.
+     *
+     * Gson silently drops unknown fields, so importing a newer backup here would destroy the
+     * fields we don't understand yet — and it would do so *after* the existing data was wiped.
+     */
+    fun isFromNewerAppVersion(currentVersion: Int = CURRENT_VERSION): Boolean = version > currentVersion
+
+    companion object {
+        /** Bump whenever [BackupData] gains a field that must not be lost on restore. */
+        const val CURRENT_VERSION = 1
     }
 }
