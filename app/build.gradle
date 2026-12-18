@@ -67,6 +67,13 @@ android {
     composeOptions {
         kotlinCompilerExtensionVersion '1.5.8'
     }
+    kapt {
+        arguments {
+            // Room schema JSONs are committed so future migrations can be validated
+            // against the exact table shapes that shipped.
+            arg("room.schemaLocation", "$projectDir/schemas")
+        }
+    }
     packagingOptions {
         resources {
             excludes += '/META-INF/{AL2.0,LGPL2.1}'
