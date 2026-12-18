@@ -198,9 +198,12 @@ class MainActivity : AppCompatActivity() {
             .setInitialDelay(initialDelay, TimeUnit.MILLISECONDS)
             .build()
 
+        // KEEP: re-enqueuing on every launch with UPDATE replaced the pending request with a
+        // fresh initial delay, so opening the app shortly before/after 17:00 could cancel
+        // that day's reminder entirely.
         WorkManager.getInstance(applicationContext).enqueueUniquePeriodicWork(
             "daily_reminder",
-            ExistingPeriodicWorkPolicy.UPDATE,
+            ExistingPeriodicWorkPolicy.KEEP,
             workRequest
         )
     }

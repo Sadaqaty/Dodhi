@@ -30,18 +30,23 @@ class ReminderWorker(context: Context, params: WorkerParameters) : CoroutineWork
             set(Calendar.MILLISECOND, 0)
         }.timeInMillis
 
+        // Exclusive end = next local midnight (the DAO uses `date < :end`), so a record
+        // stamped at 23:59 is still counted.
         val todayEnd = Calendar.getInstance().apply {
-            set(Calendar.HOUR_OF_DAY, 23)
-            set(Calendar.MINUTE, 59)
-            set(Calendar.SECOND, 59)
-            set(Calendar.MILLISECOND, 999)
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            add(Calendar.DAY_OF_YEAR, 1)
         }.timeInMillis
 
-        // Get records for today
+        // Get records for today. A database failure must NOT be treated as "no entries":
+        // that posted a "don't forget to enter your records" reminder on top of a real error.
         val records = try {
             dao.getRecordsInPeriod(todayStart, todayEnd).first()
         } catch (e: Exception) {
-            emptyList()
+            e.printStackTrace()
+            return Result.retry()
         }
 
         // If no records have been filled, trigger the charming notification
@@ -65,6 +70,12 @@ class ReminderWorker(context: Context, params: WorkerParameters) : CoroutineWork
 
     @SuppressLint("MissingPermission")
     private fun showNotification(title: String, message: String) {
+        // Android 13+ requires POST_NOTIFICATIONS; without it (or with notifications turned
+        // off in settings) notify() is a silent no-op and the reminder feature is dead.
+        if (!androidx.core.app.NotificationManagerCompat.from(applicationContext).areNotificationsEnabled()) {
+            return
+        }
+
         val notificationManager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channelId = "dodhi_daily_reminders"
         
