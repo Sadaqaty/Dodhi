@@ -132,6 +132,11 @@
     <string name="tour_backup_desc">Your data is safe! Export a backup anytime from Settings and restore it on any device.</string>
     <string name="skip">Skip</string>
     <string name="next">Next</string>
+    <string name="back">Back</string>
+    <string name="invalid_quantity_error">Enter a valid quantity</string>
+    <string name="invalid_amount_error">Enter a valid amount</string>
+    <string name="confirm_delete_title">Delete this customer?</string>
+    <string name="confirm_delete_message">This permanently deletes the customer together with all of their delivery records and payments. This cannot be undone.</string>
     <string name="finish">Get Started</string>
 
     <string name="app_music">App Music</string>

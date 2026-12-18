@@ -132,6 +132,11 @@
     <string name="tour_backup_desc">آپ کا ڈیٹا محفوظ ہے! سیٹنگز سے کبھی بھی بیک اپ ایکسپورٹ کریں اور کسی بھی ڈیوائس پر بحال کریں۔</string>
     <string name="skip">چھوڑیں</string>
     <string name="next">اگلا</string>
+    <string name="back">پیچھے</string>
+    <string name="invalid_quantity_error">درست مقدار درج کریں</string>
+    <string name="invalid_amount_error">درست رقم درج کریں</string>
+    <string name="confirm_delete_title">یہ گاہک ختم کریں؟</string>
+    <string name="confirm_delete_message">اس کے سارے دودھ کے ریکارڈ اور ادائیگیاں ہمیشہ کے لیے ختم ہو جائیں گی۔ واپس نہیں ہو سکتے۔</string>
     <string name="finish">شروع کریں</string>
 
     <string name="app_music">ایپ میوزک</string>
